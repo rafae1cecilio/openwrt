@@ -11,7 +11,7 @@
 #       (chama /usr/sbin/ts-up do device, que le /etc/site.env -> NADA de secret neste repo).
 #
 # SEGURANCA: repo PUBLICO + exec como root. Mantenha 2FA na conta GitHub.
-#            NUNCA ponha secrets aqui (a key vem do rc.local do device).
+#            NUNCA ponha secrets aqui (a key vem do /etc/site.env do device, via ts-up).
 #            No goias SAUDAVEL este script e NO-OP (tailscale up -> sai cedo).
 #            Audit G1/G8: o proprio custom.sh e verificado por usign (recovery-run) antes de
 #            rodar, e o cmd-$H.sh abaixo idem (quando a pubkey real esta no device). Ao editar
@@ -26,17 +26,20 @@ H=$(uci -q get system.@system[0].hostname 2>/dev/null | tr 'A-Z' 'a-z'); [ -n "$
 # ---- (1) hook de comando remoto por-host (roda 1x por mudanca; audit G8: VERIFICADO) ----
 # md5 = marcador de DEDUP (nao cripto). A integridade vem da assinatura usign: se a pubkey
 # (/etc/recovery.pub) estiver ativa -> FAIL-CLOSED, exige cmd-$H.sh.sig valida antes do exec.
-# Placeholder (signing nao configurado) -> comportamento LEGADO (exec sem verificar) + WARN.
+# So o placeholder (signing nao configurado) -> comportamento LEGADO (exec sem verificar) + WARN;
+# pubkey vazia/ausente tambem verifica (fail-closed).
 PUB=/etc/recovery.pub
-TMP="/tmp/cmd-$H.sh.$$"; CSIG="/tmp/cmd-$H.sh.sig.$$"
+# mktemp (0600, nome aleatorio): nome previsivel em /tmp (1777) deixaria um usuario nao-root (r1) pre-criar o arquivo
+# Falha do mktemp so pula o hook: o watchdog do tailscale (2) roda sempre (lifeline do goias).
+TMP=$(mktemp) && CSIG=$(mktemp) || { log "mktemp falhou: pula cmd-$H.sh, watchdog segue"; TMP=; }
 trap 'rm -f "$TMP" "$CSIG"' EXIT                                 # limpa mesmo se um exit disparar antes do fim
-if curl -fsSL "$REPO/cmd-$H.sh" -o "$TMP" 2>/dev/null && [ -s "$TMP" ]; then
+if [ -n "$TMP" ] && curl -fsSL "$REPO/cmd-$H.sh" -o "$TMP" 2>/dev/null && [ -s "$TMP" ]; then
 	# md5 normalizado (strip do newline final, = formato antigo printf '%s' "$cmd") -> o
 	# /etc/cmd-$H.seen sobrevive a transicao p/ esta versao sem re-exec espurio de um cmd ja rodado.
 	sig=$(printf '%s' "$(cat "$TMP")" | md5sum | cut -d' ' -f1)
 	if [ "$sig" != "$(cat /etc/cmd-$H.seen 2>/dev/null)" ]; then
 		ok=0
-		if [ -s "$PUB" ] && ! grep -q PLACEHOLDER "$PUB"; then
+		if ! grep -q PLACEHOLDER "$PUB" 2>/dev/null; then
 			# pubkey ATIVA -> FAIL-CLOSED. usign ausente = recusa (sem downgrade p/ legado).
 			# Distingue "sem usign" / "sem .sig" / "sig invalida" (debug de ativacao).
 			if ! command -v usign >/dev/null 2>&1; then
@@ -75,16 +78,9 @@ log "tailscale BackendState='$(state)' (nao Running) -> recovery"
 /etc/init.d/tailscale enable  2>/dev/null
 /etc/init.d/tailscale restart 2>/dev/null
 sleep 8
-# Re-roda 'tailscale up' com as mesmas flags do boot. Caminho preferido: /usr/sbin/ts-up
-# (wrapper le /etc/site.env). Fallback grep no rc.local: cobre devices ainda com firmware
-# antigo (pre-refator); apos AMBOS reflashados, o fallback pode sair.
-if [ -x /usr/sbin/ts-up ]; then
-	log "re-roda /usr/sbin/ts-up"
-	/usr/sbin/ts-up >>"$LOG" 2>&1
-else
-	tsup=$(grep -E '^[[:space:]]*tailscale up' /etc/rc.local | head -1)
-	[ -n "$tsup" ] && { log "re-roda tailscale up (legacy grep)"; eval "$tsup" >>"$LOG" 2>&1; }
-fi
+# Re-roda 'tailscale up' com as mesmas flags do boot: /usr/sbin/ts-up (le /etc/site.env).
+log "re-roda /usr/sbin/ts-up"
+/usr/sbin/ts-up >>"$LOG" 2>&1
 sleep 5
 [ "$(state)" = "Running" ] && { log "RECUPERADO"; rm -f /tmp/ts.fails; exit 0; }
 
